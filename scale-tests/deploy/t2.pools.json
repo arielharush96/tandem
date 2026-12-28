@@ -1,0 +1,33 @@
+{
+  "small": {
+    "namespace": "aharush-inference",
+    "service": "aharush-t2-small",
+    "port": 8000,
+    "pods": [
+      "aharush-t2-small-g1-0",
+      "aharush-t2-small-g1-1",
+      "aharush-t2-small-g1-2",
+      "aharush-t2-small-g1-3",
+      "aharush-t2-small-g1-4",
+      "aharush-t2-small-g1-5",
+      "aharush-t2-small-g1-6",
+      "aharush-t2-small-g1-7",
+      "aharush-t2-small-g2-0",
+      "aharush-t2-small-g2-1",
+      "aharush-t2-small-g2-2",
+      "aharush-t2-small-g2-3",
+      "aharush-t2-small-g2-4",
+      "aharush-t2-small-g2-5",
+      "aharush-t2-small-g2-6",
+      "aharush-t2-small-g2-7",
+      "aharush-t2-small-g3-0",
+      "aharush-t2-small-g3-1",
+      "aharush-t2-small-g3-2",
+      "aharush-t2-small-g3-3",
+      "aharush-t2-small-g3-4",
+      "aharush-t2-small-g3-5",
+      "aharush-t2-small-g3-6",
+      "aharush-t2-small-g3-7"
+    ]
+  }
+}

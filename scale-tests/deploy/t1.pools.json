@@ -1,0 +1,15 @@
+{
+  "large": {
+    "namespace": "aharush-inference",
+    "service": "aharush-t1-large",
+    "port": 8000,
+    "pods": [
+      "aharush-t1-large-g1-0",
+      "aharush-t1-large-g1-1",
+      "aharush-t1-large-g2-0",
+      "aharush-t1-large-g2-1",
+      "aharush-t1-large-g3-0",
+      "aharush-t1-large-g3-1"
+    ]
+  }
+}
