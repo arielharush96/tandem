@@ -144,8 +144,18 @@ class Inventory:
         require(not errors, "cleanup incomplete: " + str(errors))
 
 
-def wait_for(inv: Inventory, jobs: list[dict], deadline: float, finished: bool) -> None:
+def _termination_reason(obj: dict) -> str:
+    status = obj.get("status", {})
+    for cs in status.get("containerStatuses", []):
+        term = cs.get("state", {}).get("terminated") or cs.get("lastState", {}).get("terminated")
+        if term and term.get("reason"):
+            return str(term["reason"])
+    return str(status.get("reason") or status.get("phase") or "Unknown")
+
+
+def wait_for(inv: Inventory, jobs: list[dict], deadline: float, finished: bool) -> dict[str, str]:
     pending = {j["workspace"]: j["node"] for j in jobs}
+    terminal_reasons: dict[str, str] = {}
     while pending:
         require(time.time() < deadline, f"fleet timeout: {len(pending)} outstanding")
         names = list(pending)
@@ -159,45 +169,50 @@ def wait_for(inv: Inventory, jobs: list[dict], deadline: float, finished: bool) 
                 key = obj["metadata"]["name"]
                 status = obj["status"]
                 phase = status.get("phase")
-                require(
-                    phase != "Failed" and (finished or phase != "Succeeded"),
-                    f"{key} unexpected {phase}: {status.get('reason', 'see pod log')}",
-                )
-                if (finished and phase == "Succeeded") or (
-                    not finished
-                    and any(
+                if not finished:
+                    require(
+                        phase not in ("Failed", "Succeeded"),
+                        f"{key} unexpected {phase} before barrier: {_termination_reason(obj)}",
+                    )
+                    if any(
                         c["type"] == "Ready" and c["status"] == "True"
                         for c in status.get("conditions", [])
-                    )
-                ):
-                    require(
-                        obj["spec"]["nodeName"] == pending[key], f"{key} node mismatch"
-                    )
+                    ):
+                        require(obj["spec"]["nodeName"] == pending[key], f"{key} node mismatch")
+                        del pending[key]
+                elif phase in ("Succeeded", "Failed"):
+                    require(obj["spec"]["nodeName"] == pending[key], f"{key} node mismatch")
+                    terminal_reasons[key] = "Succeeded" if phase == "Succeeded" else _termination_reason(obj)
                     del pending[key]
         if pending:
             time.sleep(10)
+    return terminal_reasons
 
 
-def results(inv: Inventory, jobs: list[dict]) -> list[dict]:
+def results(inv: Inventory, jobs: list[dict], reasons: dict[str, str], start: float, ended: float) -> list[dict]:
     rows = []
-    errors = []
     for job in jobs:
         key = job["workspace"]
-        try:
-            log = inv.cluster.command(
-                inv.cluster.ns, "logs", key, "-c", "agent", "--tail=1500"
-            )
-            lines = [
-                line for line in log.splitlines() if line.startswith("AHARUSH_RESULT ")
-            ]
-            require(len(lines) == 1, "expected one graded result and verified cleanup")
+        reason = reasons.get(key, "Unknown")
+        log = inv.cluster.command(inv.cluster.ns, "logs", key, "-c", "agent", "--tail=1500")
+        lines = [line for line in log.splitlines() if line.startswith("AHARUSH_RESULT ")]
+        if len(lines) == 1:
             row = json.loads(lines[0].split(" ", 1)[1])
             require(all(row[k] == v for k, v in job.items()), "incorrect assignment")
-            rows.append(row)
-            (inv.out / (key + ".json")).write_text(json.dumps(row))
-        except Exception as exc:
-            errors.append(f"{key}: {exc}")
-    require(not errors, "incomplete agents: " + str(errors))
+            row["pod_reason"] = reason
+        else:
+            # Pod died mid-run (e.g., OOMKilled / Evicted / SIGKILL) before emitting result
+            row = {
+                **job,
+                "begin": start,
+                "end": ended,
+                "passed": False,
+                "pod_reason": reason,
+                "telemetry": None,
+                "requests_log": [],
+            }
+        rows.append(row)
+        (inv.out / (key + ".json")).write_text(json.dumps(row))
     return rows
 
 
