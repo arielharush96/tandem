@@ -99,7 +99,6 @@ def run(job: dict) -> dict:
     with observe(job) as events:
         return session(job, events)
 
-
 def session(job: dict, events: list[dict]) -> dict:
     try:
         prepared = lifecycle("prepare", job, provider_url=BASE + "/v1")
@@ -126,6 +125,8 @@ def session(job: dict, events: list[dict]) -> dict:
             time.sleep(1)
         start = float((ROOT / "start").read_text())
         delay = start - time.time()
+        if delay < -60:
+            raise RuntimeError("missed fleet barrier")
         if delay > 0:
             time.sleep(delay)
         events.clear()
@@ -150,10 +151,14 @@ def session(job: dict, events: list[dict]) -> dict:
         else:
             passed = False
             stats = {
-                "turns": 0, "compactions": 0,
-                "llm_seconds": 0.0, "queue_seconds": 0.0,
-                "tool_seconds": 0.0, "host_seconds": 0.0,
-                "prefix_hits": 0, "prefix_queries": 0,
+                "turns": 0,
+                "compactions": 0,
+                "llm_seconds": 0.0,
+                "queue_seconds": 0.0,
+                "tool_seconds": 0.0,
+                "host_seconds": 0.0,
+                "prefix_hits": 0,
+                "prefix_queries": 0,
             }
         stats.update(
             model=job["model"],
