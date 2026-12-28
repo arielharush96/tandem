@@ -424,3 +424,125 @@ def test_model_transport(monkeypatch):
     assert sent == [{"model": job["model"], "temperature": 0}]
     assert len(events) == 1 and events[0]["status"] == 200
     assert b"400" in handler.wfile.getvalue()
+
+
+def test_oom_and_failed_agent(tmp_path):
+    c = Fake()
+    jobs = fleet.assignments(tiny(), site(), "aharush-test")
+    inv = fleet.Inventory(c, "aharush-test", tmp_path)
+    rows = fleet.results(inv, jobs[:1], {jobs[0]["workspace"]: "OOMKilled"}, 10, 100)
+    job = jobs[1]
+    stats = grade(job)["telemetry"]
+    stats.update(turns=0, requests=1)
+    rows.append(
+        {
+            **job,
+            "passed": False,
+            "begin": 11,
+            "end": 13,
+            "telemetry": stats,
+            "agent_error": "timeout",
+            "requests_log": [{"status": 503, "begin": 11, "end": 12}],
+        }
+    )
+    summary = collect.summarize(rows, 10)
+    assert summary["failed_agents"] == 2 and summary["oom_killed"] == 1
+    assert (
+        summary["http_errors"] == 1
+        and summary["peak"] == 1
+        and summary["duration"] == 2
+    )
+    assert summary["pass_at_1"] == 0
+
+
+def test_oom_query_and_missing_metrics(monkeypatch, tmp_path):
+    q = collect.queries(site(), "t3", "aharush-test")["oom"]
+    assert q.count("aharush-test-.*") == 2 and "max by" in q
+
+    def fetch(s, query, *args):
+        if query == q:
+            raise RuntimeError("unavailable")
+        return {}
+
+    monkeypatch.setattr(collect, "fetch", fetch)
+    with pytest.raises(ValueError, match="missing metrics: oom"):
+        collect.collect(site(), "t3", "aharush-test", tmp_path, 0, 1)
+
+
+def test_router_probe(monkeypatch):
+    import io
+
+    s = site()
+    for p in s["pools"].values():
+        p["router_prefix"] = "router-"
+    jobs = fleet.assignments(tiny(), s, "aharush-test")
+    assert sum(job["probe_router"] for job in jobs) == 2
+
+    class Wrong:
+        def open(self, *a, **kw):
+            return io.BytesIO(b'{"model":"wrong","choices":[{}]}')
+
+    monkeypatch.setattr(worker.urllib.request, "build_opener", lambda *a: Wrong())
+    with pytest.raises(RuntimeError, match="router"):
+        worker.probe_router(jobs[0]["model"])
+
+
+@pytest.mark.parametrize("infra", [True, False])
+def test_resume_and_exit_status(monkeypatch, tmp_path, infra):
+    c = Fake()
+    monkeypatch.setenv("THANOS_TOKEN", "test")
+    monkeypatch.setattr(runner, "verify_report", lambda *a: None)
+    monkeypatch.setattr(runner, "preflight_metrics", lambda *a: None)
+    monkeypatch.setattr(runner, "Cluster", lambda s: c)
+    monkeypatch.setattr(c, "preflight", lambda *a: None, raising=False)
+    path = tmp_path / "site.json"
+    path.write_text(json.dumps(site()))
+    report = tmp_path / "report.json"
+    report.write_text("{}")
+    args = [
+        "--execute",
+        "--site",
+        str(path),
+        "--forge-report",
+        str(report),
+        "--results-root",
+        str(tmp_path),
+        "--sizes",
+        "4",
+        "--harness",
+        "hermes",
+        "--repetitions",
+        "2",
+    ]
+    calls = []
+
+    def execute(c, f, out):
+        calls.append(f.repetition)
+        bad = len(calls) == 1
+        if bad and infra:
+            raise ValueError("cleanup incomplete")
+        return dict(
+            peak=4,
+            failed_agents=int(bad),
+            http_errors=0,
+            skew_exceeded=False,
+            requests_per_second=1,
+            duration=10,
+            pass_at_1=0,
+            launch_skew=0,
+        )
+
+    monkeypatch.setattr(runner, "execute", execute)
+    assert runner.main("t3", args) == 1
+    assert calls == ([1] if infra else [1, 2])
+    out = next(tmp_path.rglob("plan.json")).parent
+    args.extend(["--resume", str(out)])
+    assert runner.main("t3", args + ["--repetitions", "3"]) == 1
+    assert runner.main("t3", args) == 0
+    assert calls == ([1, 1, 2] if infra else [1, 2, 1])
+    assert json.loads((out / "complete.json").read_text()) == {
+        "fleets": 2,
+        "ok": 2,
+        "failed": 0,
+    }
+    assert not c.items

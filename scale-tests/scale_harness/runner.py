@@ -1,5 +1,7 @@
 """Offline plan by default. Cluster access requires an explicit mode and site."""
+
 import signal
+import hashlib
 import argparse
 from dataclasses import asdict
 import json
@@ -8,7 +10,7 @@ from pathlib import Path
 import sys
 import uuid
 from .collect import aggregate, queries, preflight_metrics, boundaries
-from .config import HARNESSES, REPLICAS, DEFAULT_TASKS, plan, require
+from .config import MODELS, HARNESSES, REPLICAS, DEFAULT_TASKS, plan, require
 from .fleet import Inventory, configmap, execute
 from .safety import Cluster, validate, verify_report
 
@@ -56,7 +58,9 @@ def main(tier: str, argv: list[str] | None = None) -> int:
         parser.error("live operations require --site and --forge-report")
     harnesses = HARNESSES if args.harness == "all" else (args.harness,)
     run = "aharush-" + uuid.uuid4().hex[:16]
-    samples: list[dict] = []
+    latest: dict[tuple[str, int, int], dict] = {}
+    site: dict = {}
+    report: dict = {}
     completed: set[tuple[str, int, int]] = set()
     if args.resume:
         out = args.resume
@@ -81,35 +85,44 @@ def main(tier: str, argv: list[str] | None = None) -> int:
             if args.forge_report:
                 report = json.loads(args.forge_report.read_text())
                 verify_report(site, report)
+        manifest = {
+            "tier": tier,
+            "replicas": REPLICAS[tier],
+            "models": MODELS,
+            "fleet_count": len(fleets),
+            "harnesses": list(harnesses),
+            "repetitions": args.repetitions,
+            "sizes": args.sizes,
+            "cohorts": {
+                str(f.n): [asdict(j) for j in f.assignments]
+                for f in fleets
+                if f.harness == harnesses[0] and f.repetition == 1
+            },
+            "tasks_sha256": hashlib.sha256(args.tasks.read_bytes()).hexdigest(),
+            "site_sha256": hashlib.sha256(
+                json.dumps(site, sort_keys=True).encode()
+            ).hexdigest(),
+            "installation": report.get("installation_id"),
+        }
+        expected = {(f.harness, f.n, f.repetition) for f in fleets}
         if args.resume:
-            require(out.is_dir(), f"resume directory not found: {out}")
+            require(
+                (out / "plan.json").is_file()
+                and json.loads((out / "plan.json").read_text()) == manifest,
+                "resume plan mismatch or legacy plan: check tier, tasks, sizes and site",
+            )
             summary_path = out / "summary.json"
             if summary_path.exists():
-                samples = json.loads(summary_path.read_text()).get("samples", [])
+                for sample in json.loads(summary_path.read_text())["samples"]:
+                    key = (sample["harness"], sample["n"], sample["repetition"])
+                    require(key in expected, "unexpected sample in resume summary")
+                    latest[key] = sample
                 completed = {
-                    (s["harness"], s["n"], s["repetition"])
-                    for s in samples
-                    if s.get("status") == "ok"
+                    key for key, value in latest.items() if value["status"] == "ok"
                 }
         else:
             out.mkdir(parents=True, exist_ok=False)
-        if not (out / "plan.json").exists():
-            save(
-                out / "plan.json",
-                {
-                    "tier": tier,
-                    "replicas": REPLICAS[tier],
-                    "fleet_count": len(fleets),
-                    "harnesses": harnesses,
-                    "repetitions": args.repetitions,
-                    "sizes": args.sizes,
-                    "cohorts": {
-                        str(f.n): [asdict(j) for j in f.assignments]
-                        for f in fleets
-                        if f.harness == harnesses[0] and f.repetition == 1
-                    },
-                },
-            )
+            save(out / "plan.json", manifest)
         print(
             f"{tier}: {len(fleets)} fleets, {sum(f.n for f in fleets)} tasks. {out}",
             flush=True,
@@ -127,6 +140,8 @@ def main(tier: str, argv: list[str] | None = None) -> int:
         lock = Inventory(cluster, run, out)
         lock.create(configmap(cluster.ns, run, "aharush-scaling-lock", {"sweep": run}))
         try:
+            if args.resume and (out / "complete.json").exists():
+                (out / "complete.json").rename(out / f"previous-completion-{run}.json")
             for fleet in fleets:
                 if (fleet.harness, fleet.n, fleet.repetition) in completed:
                     print(f"SKIP {fleet.label} (already ok)", flush=True)
@@ -141,12 +156,21 @@ def main(tier: str, argv: list[str] | None = None) -> int:
                     "repetition": fleet.repetition,
                     "status": "failed",
                 }
-                samples.append(entry)
+                entry["directory"] = folder.name
+                latest[fleet.harness, fleet.n, fleet.repetition] = entry
                 print(fleet.label, flush=True)
                 try:
                     cluster.preflight(tier, report, fleet.n)
                     entry.update(execute(cluster, fleet, folder))
                     entry["status"] = "ok"
+                    if (
+                        entry["failed_agents"]
+                        or entry["http_errors"]
+                        or entry["skew_exceeded"]
+                        or entry["peak"] != fleet.n
+                    ):
+                        entry["status"] = "saturated"
+
                 except Exception as exc:
                     entry["error"] = str(exc)
                     print(
@@ -154,9 +178,10 @@ def main(tier: str, argv: list[str] | None = None) -> int:
                         file=sys.stderr,
                         flush=True,
                     )
-                    if args.stop_on_error:
-                        raise
+                    raise
                 finally:
+                    samples = list(latest.values())
+                    save(folder / "attempt.json", entry)
                     save(
                         out / "summary.json",
                         {
@@ -165,8 +190,11 @@ def main(tier: str, argv: list[str] | None = None) -> int:
                             "saturation_candidates": boundaries(samples),
                         },
                     )
+                if args.stop_on_error and entry["status"] != "ok":
+                    return 1
         finally:
             lock.cleanup()
+        samples = list(latest.values())
         failed_count = sum(1 for s in samples if s["status"] != "ok")
         save(
             out / "complete.json",
@@ -176,7 +204,7 @@ def main(tier: str, argv: list[str] | None = None) -> int:
                 "failed": failed_count,
             },
         )
-        return 0
+        return int(failed_count > 0)
     except Exception as exc:
         print(f"STOPPED {tier}: {exc}", file=sys.stderr)
         return 1

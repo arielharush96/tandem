@@ -11,12 +11,16 @@ from .safety import Cluster
 
 
 def assignments(fleet: Fleet, site: dict, run: str) -> list[dict]:
-    jobs = []
+    jobs: list[dict] = []
     for index, assignment in enumerate(fleet.assignments):
         pool = site["pools"][assignment.pool]
+        probe = ("router_prefix" in pool or "router_pods" in pool) and not any(
+            j["pool"] == assignment.pool for j in jobs
+        )
         jobs.append(
             {
                 **asdict(assignment),
+                "probe_router": probe,
                 "harness": fleet.harness,
                 "workspace": f"{run}-{index:04}",
                 "node": site["agents"][index % 3],
@@ -146,14 +150,22 @@ class Inventory:
 
 def _termination_reason(obj: dict) -> str:
     status = obj.get("status", {})
+    if status.get("reason") in ("Evicted", "DeadlineExceeded"):
+        return str(status["reason"])
     for cs in status.get("containerStatuses", []):
-        term = cs.get("state", {}).get("terminated") or cs.get("lastState", {}).get("terminated")
+        if cs.get("name", "agent") != "agent":
+            continue
+        term = cs.get("state", {}).get("terminated") or cs.get("lastState", {}).get(
+            "terminated"
+        )
         if term and term.get("reason"):
             return str(term["reason"])
     return str(status.get("reason") or status.get("phase") or "Unknown")
 
 
-def wait_for(inv: Inventory, jobs: list[dict], deadline: float, finished: bool) -> dict[str, str]:
+def wait_for(
+    inv: Inventory, jobs: list[dict], deadline: float, finished: bool
+) -> dict[str, str]:
     pending = {j["workspace"]: j["node"] for j in jobs}
     terminal_reasons: dict[str, str] = {}
     while pending:
@@ -178,30 +190,58 @@ def wait_for(inv: Inventory, jobs: list[dict], deadline: float, finished: bool) 
                         c["type"] == "Ready" and c["status"] == "True"
                         for c in status.get("conditions", [])
                     ):
-                        require(obj["spec"]["nodeName"] == pending[key], f"{key} node mismatch")
+                        require(
+                            obj["spec"]["nodeName"] == pending[key],
+                            f"{key} node mismatch",
+                        )
                         del pending[key]
                 elif phase in ("Succeeded", "Failed"):
-                    require(obj["spec"]["nodeName"] == pending[key], f"{key} node mismatch")
-                    terminal_reasons[key] = "Succeeded" if phase == "Succeeded" else _termination_reason(obj)
+                    require(
+                        obj["spec"]["nodeName"] == pending[key], f"{key} node mismatch"
+                    )
+                    terminal_reasons[key] = (
+                        "Succeeded"
+                        if phase == "Succeeded"
+                        else _termination_reason(obj)
+                    )
                     del pending[key]
         if pending:
             time.sleep(10)
     return terminal_reasons
 
 
-def results(inv: Inventory, jobs: list[dict], reasons: dict[str, str], start: float, ended: float) -> list[dict]:
+def results(
+    inv: Inventory,
+    jobs: list[dict],
+    reasons: dict[str, str],
+    start: float,
+    ended: float,
+) -> list[dict]:
     rows = []
     for job in jobs:
         key = job["workspace"]
         reason = reasons.get(key, "Unknown")
-        log = inv.cluster.command(inv.cluster.ns, "logs", key, "-c", "agent", "--tail=1500")
-        lines = [line for line in log.splitlines() if line.startswith("AHARUSH_RESULT ")]
+        lost = reason in ("OOMKilled", "Evicted", "DeadlineExceeded")
+        log = (
+            ""
+            if lost
+            else inv.cluster.command(
+                inv.cluster.ns, "logs", key, "-c", "agent", "--tail=1500"
+            )
+        )
+        lines = [
+            line for line in log.splitlines() if line.startswith("AHARUSH_RESULT ")
+        ]
         if len(lines) == 1:
             row = json.loads(lines[0].split(" ", 1)[1])
             require(all(row[k] == v for k, v in job.items()), "incorrect assignment")
+            require(reason == "Succeeded", f"{key} unexpected termination: {reason}")
             row["pod_reason"] = reason
         else:
-            # Pod died mid-run (e.g., OOMKilled / Evicted / SIGKILL) before emitting result
+            require(
+                lost,
+                f"{key} {reason}: expected exactly one result and verified cleanup",
+            )
             row = {
                 **job,
                 "begin": start,
@@ -286,4 +326,3 @@ def execute(cluster: Cluster, fleet: Fleet, out: Path) -> dict:
         (out / "failures.json").write_text(json.dumps(errors))
     require(not errors, "; ".join(errors))
     return stats
-

@@ -99,6 +99,27 @@ def run(job: dict) -> dict:
     with observe(job) as events:
         return session(job, events)
 
+
+def probe_router(model: str) -> None:
+    request = urllib.request.Request(
+        BASE + "/v1/chat/completions",
+        data=json.dumps(
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": "OK"}],
+                "max_tokens": 1,
+            }
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+        request, timeout=90
+    ) as response:
+        answer = json.load(response)
+    if answer.get("model") != model or not answer.get("choices"):
+        raise RuntimeError(f"router did not serve {model}")
+
+
 def session(job: dict, events: list[dict]) -> dict:
     try:
         prepared = lifecycle("prepare", job, provider_url=BASE + "/v1")
@@ -117,6 +138,8 @@ def session(job: dict, events: list[dict]) -> dict:
                 raise RuntimeError(f"incorrect live binding: {field}")
         if prepared["fresh"] is not True or not prepared["prompt"].strip():
             raise RuntimeError("invalid task state")
+        if job.get("probe_router"):
+            probe_router(job["model"])
         READY.touch(exist_ok=False)
         deadline = time.monotonic() + 3900
         while not (ROOT / "start").exists():
@@ -184,6 +207,8 @@ def session(job: dict, events: list[dict]) -> dict:
 if __name__ == "__main__":
 
     def terminate(signum: int, frame: object) -> None:
+        if signum == signal.SIGALRM:
+            raise TimeoutError("agent exceeded 24 hours")
         raise SystemExit(128 + signum)
 
     signal.signal(signal.SIGTERM, terminate)

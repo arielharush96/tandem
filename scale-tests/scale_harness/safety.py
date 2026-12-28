@@ -66,6 +66,17 @@ def validate(site: dict, tier: str, harnesses: tuple[str, ...], maximum: int) ->
         p = site["pools"][pool]
         name(p["namespace"])
         name(p["service"])
+        require(
+            not ("router_prefix" in p and "router_pods" in p),
+            "choose one router selector",
+        )
+        if "router_pods" in p:
+            require(
+                isinstance(p["router_pods"], list)
+                and p["router_pods"]
+                and all(name(k) for k in p["router_pods"]),
+                "empty router inventory",
+            )
         require(len(p["pods"]) == count, f"{pool} requires {count} pods")
         pods.extend(map(name, p["pods"]))
         require(
@@ -197,8 +208,8 @@ class Cluster:
                 addr["targetRef"]["name"]
                 for s in endpoints.get("subsets", [])
                 for addr in s.get("addresses", [])
-                if "targetRef" in addr
             }
+            require(targets, f"{pool} has no ready endpoints")
             if "router_prefix" in p:
                 prefix = p["router_prefix"]
                 require(
