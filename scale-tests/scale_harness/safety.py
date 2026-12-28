@@ -197,11 +197,27 @@ class Cluster:
                 addr["targetRef"]["name"]
                 for s in endpoints.get("subsets", [])
                 for addr in s.get("addresses", [])
+                if "targetRef" in addr
             }
-            require(
-                targets == set(p["pods"]),
-                f"{pool} service does not select expected replicas",
-            )
+            if "router_prefix" in p:
+                prefix = p["router_prefix"]
+                require(
+                    isinstance(prefix, str)
+                    and prefix.strip()
+                    and bool(targets)
+                    and all(t.startswith(prefix) for t in targets),
+                    f"{pool} router service does not select ready pods with prefix {prefix!r}",
+                )
+            elif "router_pods" in p:
+                require(
+                    targets == set(p["router_pods"]),
+                    f"{pool} router service does not select expected router replicas",
+                )
+            else:
+                require(
+                    targets == set(p["pods"]),
+                    f"{pool} service does not select expected replicas",
+                )
             service = self.get(p["namespace"], "service", p["service"])
             require(
                 any(x["port"] == p["port"] for x in service["spec"]["ports"]),

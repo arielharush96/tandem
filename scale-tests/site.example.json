@@ -26,7 +26,7 @@
     "kubelet": "kubelet_running_pods{node=~\"agent-a|agent-b|agent-c\"}",
     "apiserver": "sum by (verb,code) (rate(apiserver_request_total{resource=\"pods\"}[1m]))",
     "evictions": "sum(kube_pod_status_reason{namespace=\"aharush-tandem-lab01-run\",pod=~\"$RUN-.*\",reason=\"Evicted\"}) or vector(0)",
-    "oom": "sum(kube_pod_container_status_last_terminated_reason{namespace=\"aharush-tandem-lab01-run\",pod=~\"$RUN-.*\",reason=\"OOMKilled\"}) or vector(0)",
+    "oom": "sum(kube_pod_container_status_terminated_reason{namespace=\"aharush-tandem-lab01-run\",reason=\"OOMKilled\"}) + sum(kube_pod_container_status_last_terminated_reason{namespace=\"aharush-tandem-lab01-run\",reason=\"OOMKilled\"}) or vector(0)",
     "scheduling": "kube_pod_start_time{namespace=\"aharush-tandem-lab01-run\",pod=~\"$RUN-.*\"} - on(pod,namespace) kube_pod_created{namespace=\"aharush-tandem-lab01-run\",pod=~\"$RUN-.*\"}"
   }
 }

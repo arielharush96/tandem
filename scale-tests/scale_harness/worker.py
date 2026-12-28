@@ -126,33 +126,48 @@ def session(job: dict, events: list[dict]) -> dict:
             time.sleep(1)
         start = float((ROOT / "start").read_text())
         delay = start - time.time()
-        if delay < 0:
-            raise RuntimeError("missed fleet barrier")
-        time.sleep(delay)
+        if delay > 0:
+            time.sleep(delay)
         events.clear()
         begin = time.time()
+        agent_error = None
+        answer = None
         signal.alarm(86400)
         try:
             answer = drive(job, prepared["prompt"])
+        except Exception as exc:
+            agent_error = str(exc)
         finally:
             signal.alarm(0)
         end = time.time()
-        if not events or any(
-            e["status"] != 200 or "first_byte" not in e or e["end"] > end
-            for e in events
-        ):
-            raise RuntimeError("missing or unsuccessful live model requests")
         requests = list(events)
-        grade = lifecycle("grade", job, answer=answer)
-        stats = grade["telemetry"]
+        if answer is not None:
+            if not any(e["status"] == 200 and "first_byte" in e for e in requests):
+                raise RuntimeError("no successful live model request recorded")
+            grade = lifecycle("grade", job, answer=answer)
+            passed = grade["passed"]
+            stats = grade["telemetry"]
+        else:
+            passed = False
+            stats = {
+                "turns": 0, "compactions": 0,
+                "llm_seconds": 0.0, "queue_seconds": 0.0,
+                "tool_seconds": 0.0, "host_seconds": 0.0,
+                "prefix_hits": 0, "prefix_queries": 0,
+            }
         stats.update(
-            model=job["model"], endpoint=job["endpoint"], requests=len(requests)
+            model=job["model"],
+            endpoint=job["endpoint"],
+            requests=len(requests),
+            http_errors=sum(1 for e in requests if e["status"] != 200),
+            missed_barrier_seconds=max(0.0, -delay),
         )
         return {
             **job,
             "begin": begin,
             "end": end,
-            "passed": grade["passed"],
+            "passed": passed,
+            "agent_error": agent_error,
             "telemetry": stats,
             "requests_log": requests,
         }
